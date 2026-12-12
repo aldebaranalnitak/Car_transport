@@ -17,12 +17,14 @@
 #define CAMERA_FRAME_HEAD 0xAAU
 #define CAMERA_CONFIRM_FRAMES 2U
 #define CAMERA_MAX_FRAME_GAP_MS 2000U
+#define CAMERA_TRACE_BYTES 16U
+#define LED_TEST_STEP_MS 500U
 #define TASK_HINT_HALF_PERIOD_MS 160U
 #define LETTER_BLINK_HALF_PERIOD_MS 300U
 
 typedef enum {APP_IDLE, APP_READING, APP_DRIVING} app_phase_t;
 typedef enum {TASK_E = 1, TASK_RECOGNIZE = 2} app_task_t;
-typedef enum {LED_IDLE, LED_TASK_HINT, LED_ARRIVED, LED_LETTER} led_pattern_t;
+typedef enum {LED_IDLE, LED_SELF_TEST, LED_TASK_HINT, LED_ARRIVED, LED_LETTER} led_pattern_t;
 
 static app_phase_t s_phase;
 static app_task_t s_task = TASK_E;
@@ -35,6 +37,16 @@ static char s_candidate;
 static char s_letter;
 static led_pattern_t s_led_pattern;
 static uint32_t s_led_started_ms;
+static struct camera_trace {
+    uint32_t bytes;
+    uint32_t overruns;
+    uint32_t first_ms;
+    uint8_t sample[CAMERA_TRACE_BYTES];
+    unsigned used;
+    bool truncated;
+    bool overrun_pending;
+    bool no_rx_reported;
+} s_rx;
 
 static const line_route_t s_following = {
     .target_distance_mm = 15000.0f,
@@ -55,6 +67,16 @@ static void UpdateLeds(uint32_t now_ms)
     bool green = false;
 
     switch (s_led_pattern) {
+    case LED_SELF_TEST:
+        /* The green step also indicates the default selection (Q1). */
+        if (elapsed < LED_TEST_STEP_MS) {
+            red = true;
+        } else if (elapsed < 2U * LED_TEST_STEP_MS) {
+            green = true;
+        } else {
+            s_led_pattern = LED_IDLE;
+        }
+        break;
     case LED_TASK_HINT: {
         uint32_t half_periods = elapsed / TASK_HINT_HALF_PERIOD_MS;
         if (half_periods >= 2U * (uint32_t)s_task) {
@@ -102,19 +124,62 @@ static void ResetCameraInput(void)
     }
 }
 
+/* Keep formatting out of the RX loop. Bound UART0 output even with noisy input. */
+static void LogCameraInput(uint32_t now_ms)
+{
+    uint32_t elapsed = now_ms - s_pressed_ms;
+    if (s_rx.overrun_pending) {
+        UART_SendString_Debug("K230 RX OVERRUN\r\n");
+        s_rx.overrun_pending = false;
+    }
+    if (s_rx.bytes == 0U && s_rx.overruns == 0U && !s_rx.no_rx_reported &&
+        elapsed >= 1000U) {
+        UART_SendString_Debug("K230 NO RX (PA25)\r\n");
+        s_rx.no_rx_reported = true;
+    }
+    if (!s_rx.used) return;
+    /* An AA arriving just before this tick usually has its code by the next. */
+    if (s_rx.used == 1U && s_rx.sample[0] == CAMERA_FRAME_HEAD &&
+        now_ms == s_rx.first_ms && elapsed < COURSE_RECOGNITION_MS) return;
+
+    static const char hex[] = "0123456789ABCDEF";
+    char data[3U * CAMERA_TRACE_BYTES];
+    unsigned pos = 0U;
+    for (unsigned i = 0U; i < s_rx.used; ++i) {
+        uint8_t byte = s_rx.sample[i];
+        if (i) data[pos++] = ' ';
+        data[pos++] = hex[byte >> 4];
+        data[pos++] = hex[byte & 0x0FU];
+    }
+    data[pos] = '\0';
+    UART_Printf_Debug("K230 RX: %s%s\r\n", data, s_rx.truncated ? " ..." : "");
+    s_rx.used = 0U;
+    s_rx.truncated = false;
+}
+
 /* K230 sends 0xAA, followed by 0..3 (A..D) or 0xFF (no result). */
 static void ReadCamera(uint32_t now_ms)
 {
     if (DL_UART_getRawInterruptStatus(UART_K230_INST,
                                       DL_UART_INTERRUPT_OVERRUN_ERROR)) {
+        if (s_phase == APP_READING) {
+            ++s_rx.overruns;
+            s_rx.overrun_pending = true;
+        }
         ResetCameraInput();
         return;
     }
     while (!DL_UART_isRXFIFOEmpty(UART_K230_INST)) {
         uint8_t byte = DL_UART_receiveData(UART_K230_INST);
-        if (s_phase != APP_READING || s_vision_count >= CAMERA_CONFIRM_FRAMES) {
-            continue;
+        if (s_phase != APP_READING) continue;
+        ++s_rx.bytes;
+        if (s_rx.used < CAMERA_TRACE_BYTES) {
+            if (s_rx.used == 0U) s_rx.first_ms = now_ms;
+            s_rx.sample[s_rx.used++] = byte;
+        } else {
+            s_rx.truncated = true;
         }
+        if (s_vision_count >= CAMERA_CONFIRM_FRAMES) continue;
         if (byte == CAMERA_FRAME_HEAD) {
             s_camera_expects_code = true;
             continue;
@@ -252,8 +317,9 @@ void AppMain_init(void)
     NVIC_EnableIRQ(UART_LINE_SENSOR_INST_INT_IRQN);
     __enable_irq();
     s_led_started_ms = SystemTick_GetMilliseconds();
-    s_led_pattern = LED_TASK_HINT;
+    s_led_pattern = LED_SELF_TEST;
     UpdateLeds(s_led_started_ms);
+    UART_SendString_Debug("LED TEST: RED -> GREEN (Q1)\r\n");
     UART_SendString_Debug("READY: S2 selects Q1/Q2 / S1 starts (Q1 default)\r\n");
 }
 
@@ -283,11 +349,13 @@ void AppMain_run(void)
             } else {
                 WheelSpeedControl_Stop(MOTOR_STOP_BRAKE);
                 ResetCameraInput();
+                s_rx = (struct camera_trace){0};
                 s_phase = APP_READING;
                 UART_SendString_Debug("READING\r\n");
             }
         }
     } else if (s_phase == APP_READING) {
+        LogCameraInput(now_ms);
         /* A pair may complete between the last two 20 ms ticks. */
         if (s_vision_count >= CAMERA_CONFIRM_FRAMES &&
             s_last_vision_ms - s_pressed_ms < COURSE_RECOGNITION_MS) {
@@ -300,6 +368,8 @@ void AppMain_run(void)
         } else if (now_ms - s_pressed_ms >= COURSE_RECOGNITION_MS) {
             s_phase = APP_IDLE;
             s_led_pattern = LED_IDLE;
+            UART_Printf_Debug("K230 bytes=%lu overruns=%lu\r\n",
+                              (unsigned long)s_rx.bytes, (unsigned long)s_rx.overruns);
             UART_SendString_Debug("CAMERA TIMEOUT\r\n");
         }
     }
