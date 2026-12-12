@@ -16,7 +16,6 @@
 
 #define CAMERA_FRAME_HEAD 0xAAU
 #define CAMERA_CONFIRM_FRAMES 2U
-#define CAMERA_MAX_FRAME_GAP_MS 2000U
 #define CAMERA_TRACE_BYTES 16U
 #define LED_TEST_STEP_MS 500U
 #define TASK_HINT_HALF_PERIOD_MS 160U
@@ -194,8 +193,7 @@ static void ReadCamera(uint32_t now_ms)
         }
 
         char letter = (char)('A' + byte);
-        if (s_vision_count == 0U || letter != s_candidate ||
-            now_ms - s_last_vision_ms > CAMERA_MAX_FRAME_GAP_MS) {
+        if (s_vision_count == 0U || letter != s_candidate) {
             s_candidate = letter;
             s_vision_count = 1U;
         } else {

@@ -36,7 +36,7 @@
 
 - 看到 UART_READY YbUart 时，使用该库配置的 TX 脚。后备路径显示 UART_READY UART2 TX IO 11，默认映射 UART2 的 TX 到 IO11。接线前核实实际 K230 型号对应的 TX 脚和接口电平。出现 UART_INIT_ERROR 或 UART_TX_ERROR 时先排查相机串口。
 - 相邻发送至少间隔 100 ms。当前画面与投票结果一致才发对应字母。二进制帧 AA 00、AA 01、AA 02、AA 03 分别代表 A、B、C、D，无可靠结果发 AA FF。
-- 在 VOFA+ 里确认 S2 切到 SELECT Q2，再按 S1 看到 READING。主控收到两次连续一致且间隔不超过 2 秒的新结果后打印 LETTER 和 READ COMPLETE。无效帧或串口溢出会取消候选，换字母或超过 2 秒则从当前帧重新计数。
+- 在 VOFA+ 里确认 S2 切到 SELECT Q2，再按 S1 看到 READING。在本轮 15 秒内连续收到两次相同的新字母后，主控打印 LETTER 和 READ COMPLETE 并点灯。无效帧或串口溢出会取消候选，换字母时从当前帧重新计数。
 - 用四张卡依次重试，再取走卡片按 S1，检查不会沿用上张结果。最后按 S2 切到 SELECT Q1，车辆在 S 点摆好后按 S1，核对 DRIVE E 和 ARRIVED。
 
 ### 第二问串口排查
